@@ -10,13 +10,14 @@ defineModule(sim, list(
   keywords = c(),
   authors = c(person(c("Ian", "Eddy", role = c("aut", "cre"), email = "ian.eddy@nrcan-rncan.gc.ca"))),
   childModules = character(0),
-  version = list(climateYear = "0.1.0.9003"),
+  version = list(climateYear = "0.1.0.9004"),
   timeframe = as.POSIXlt(c(NA, NA)),
   timeunit = "year",
   loadOrder = list(before = c("fireSense_dataPrepPredict")),
   citation = list("citation.bib"),
   documentation = list("NEWS.md", "README.md", "climateYear.Rmd"),
-  reqdPkgs = list("SpaDES.core (>= 2.1.8.9999)", "data.table", "ggplot2", "terra", "reproducible"),
+  reqdPkgs = list("SpaDES.core (>= 2.1.8.9999)", "data.table", "ggplot2", "terra", "sf", "reproducible",
+                  "PredictiveEcology/climateData@development (>= 3.0.0.9000)"),
   parameters = bindrows(
     #defineParameter("paramName", "paramClass", value, min, max, "parameter description"),
     defineParameter(".studyAreaName", "character", NA, NA, NA,
@@ -35,7 +36,13 @@ defineModule(sim, list(
                     " in sort(unique(c(historicalClimateRaster, projectedClimateRasters)))"),
     defineParameter("samplingStartYear", "numeric", NA, NA, NA, 
                     desc = paste("if randomly sampling the year for a given climate,", 
-                                 "the simulation year at which to begin this process"))
+                                 "the simulation year at which to begin this process")),
+    defineParameter("yearSeed", "integer", NA_integer_, NA, NA,
+                    paste("When set, every simulation year's climate year is drawn once, at the first `getClimate`",
+                          "event, from this seed, independently of any other use of random numbers in the run: runs",
+                          "with the same `yearSeed` and `samplingRange` get the same sequence (e.g. all study areas",
+                          "of one replicate). Requires `samplingRange`, and every year in it must be available.",
+                          "NA: draw each year from the session's random numbers, as before"))
   ),
   inputObjects = bindrows(
     #expectsInput("objectName", "objectClass", "input object description", sourceURL, ...),
@@ -55,6 +62,13 @@ defineModule(sim, list(
                   desc = "a year from projectedClimateRasters, updated annually"),
     createsOutput(objectName = "climateYearRecord", objectClass = "data.table", 
                   desc = "record of which climate year was used for which simulation year"),
+    createsOutput(objectName = "climateYearsUsed", objectClass = "data.table",
+                  desc = paste("one row per simulation year and climate variable: the climate year used,",
+                               "whether it came from historical or projected rasters, the source file (`sourceFile`),",
+                               "its md5 checksum (`sourceMd5`, taken the first time the file is used in a run)",
+                               "and layer name it was read from, and the per-year file (`yearFile`, a .vrt",
+                               "in `file.path(outputPath(sim), \"climate\")` that points at the source band).",
+                               "Also written to `climateYearsUsed.csv` in `outputPath(sim)` every year")),
     createsOutput(objectName = "currentClimateRasters", objectClass = "SpatRaster", 
                   desc= "a single-year subset of projected or historical rasters")
   )
@@ -72,31 +86,80 @@ doEvent.climateYear = function(sim, eventTime, eventType) {
       sim <- scheduleEvent(sim, start(sim), "climateYear", "getClimate")
     },
     getClimate = {
-      availableYears <- c()
-      if (!is.null(sim$projectedClimateRasters)){
-        availableYears <- names(sim$projectedClimateRasters[[1]])
-      }
-      if (!is.null(sim$historicalClimateRasters)){
-        availableYears <- sort(unique(c(availableYears, names(sim$historicalClimateRasters[[1]]))))
-      }
+      availableYears <- availableClimateYears(sim$projectedClimateRasters, sim$historicalClimateRasters)
      
-      sim$climateYear <- sampleYear(Time = time(sim), 
-                                    Available = availableYears,
-                                    Starting = P(sim)$samplingStartYear,
-                                    Ending = P(sim)$samplingEndYear,
-                                    Range = P(sim)$samplingRange)
+      ## the climate rasters may come from another module, so they are first known here, not in Init
+      if (!is.na(P(sim)$yearSeed) && is.null(mod$yearSequence)) {
+        checkYearSeedRange(P(sim)$samplingRange, availableYears)
+        mod$yearSequence <- yearSequence(start(sim):end(sim), P(sim)$samplingRange, P(sim)$yearSeed)
+      }
+      sim$climateYear <- if (is.null(mod$yearSequence)) {
+        sampleYear(Time = time(sim), 
+                   Available = availableYears,
+                   Starting = P(sim)$samplingStartYear,
+                   Ending = P(sim)$samplingEndYear,
+                   Range = P(sim)$samplingRange)
+      } else {
+        unname(mod$yearSequence[as.character(time(sim))])
+      }
       
       #prioritize historical rasters
       rasToGet <- paste0("year", sim$climateYear)
       if (any(rasToGet %in% names(sim$historicalClimateRasters[[1]]))) {
-        sim$currentClimateRasters <- lapply(sim$historicalClimateRasters, "[[", rasToGet) |>
-          rast()
+        srcRasters <- sim$historicalClimateRasters
+        srcType <- "historical"
       } else {
-        sim$currentClimateRasters <- lapply(sim$projectedClimateRasters, "[[", rasToGet) |> 
-          rast()
+        srcRasters <- sim$projectedClimateRasters
+        srcType <- "projected"
+      }
+      currentLyrs <- lapply(srcRasters, "[[", rasToGet) |> rast()
+      srcFiles <- vapply(srcRasters, function(x) paste(unique(Filenames(x)), collapse = ";"), character(1))
+      
+      ## Each simulation year gets its own small .vrt in the run's outputPath that points at the
+      ## source stack's band (no pixels are copied). Sources that are not single files on disk
+      ## are written to a .tif instead.
+      climDir <- file.path(outputPath(sim), "climate")
+      dir.create(climDir, recursive = TRUE, showWarnings = FALSE)
+      fnStem <- file.path(climDir, paste0("climate_simYear", time(sim), "_climYear", sim$climateYear))
+      fn <- paste0(fnStem, ".vrt")
+      if (buildYearVrt(srcRasters, rasToGet, names(currentLyrs), fn)) {
+        sim$currentClimateRasters <- rast(fn)
+        names(sim$currentClimateRasters) <- names(currentLyrs)
+      } else {
+        fn <- paste0(fnStem, ".tif")
+        ## the default placeholder layers (no climate supplied) have no values to write
+        sim$currentClimateRasters <- if (any(terra::hasValues(currentLyrs)))
+          writeRaster(currentLyrs, filename = fn, overwrite = TRUE) else currentLyrs
       }
       
-      sim$currentClimateRasters <- writeClimateYear(sim$currentClimateRasters, rasToGet)
+      ## md5 of a source stack can be multi-GB: compute it once per file per run
+      srcMd5 <- vapply(srcFiles, function(srcF) {
+        files <- strsplit(srcF, ";", fixed = TRUE)[[1]]
+        files <- files[nzchar(files) & file.exists(files)]
+        if (!length(files)) return(NA_character_)
+        newF <- setdiff(files, names(mod$md5))
+        if (length(newF)) mod$md5[newF] <- unname(tools::md5sum(newF))
+        paste(mod$md5[files], collapse = ";")
+      }, character(1))
+      
+      ## one row per climate variable, so it is known later which climate each simulation year used
+      sim$climateYearsUsed <- rbind(sim$climateYearsUsed,
+                                    data.table(simYear = time(sim),
+                                               climateYear = sim$climateYear,
+                                               source = srcType,
+                                               variable = if (is.null(names(srcRasters))) as.character(seq_along(srcRasters)) else names(srcRasters),
+                                               sourceFile = unname(srcFiles),
+                                               sourceMd5 = unname(srcMd5),
+                                               layer = rasToGet,
+                                               yearFile = normalizePath(fn, mustWork = FALSE)))
+      
+      ## The whole table is rewritten every year (to a temporary file, then renamed), so a killed
+      ## run leaves a complete CSV of the finished years; appending could leave a partial last line
+      ## and would duplicate rows if a run restarts into the same outputPath.
+      csv <- file.path(outputPath(sim), "climateYearsUsed.csv")
+      csvTmp <- paste0(csv, ".tmp")
+      data.table::fwrite(sim$climateYearsUsed, csvTmp)
+      file.rename(csvTmp, csv)
       
       sim$climateYearRecord <- rbind(sim$climateYearRecord, 
                                      data.table(simYear = time(sim), 
@@ -111,9 +174,21 @@ doEvent.climateYear = function(sim, eventTime, eventType) {
 
 ### template initialization
 Init <- function(sim) {
+ mod$md5 <- character(0) ## md5 of each source stack file, filled as files are first used
+ ## model-year times match no climate year; a samplingRange is the deliberate way to sample with them
+ ## NULL when .inputObjects did not run: SpaDES.core skips it when every input was supplied
+ if (!isFALSE(mod$climateSupplied) && all(is.na(P(sim)$samplingRange)))
+   checkCalendarYears(start(sim), end(sim), module = "climateYear",
+                      hint = "To draw random climate years on purpose, set `samplingRange`.")
+ mod$yearSequence <- NULL ## drawn at the first getClimate event when `yearSeed` is set
 
  #make climateYearRecord
  sim$climateYearRecord <- data.table(simYear = numeric(0), climateYear = numeric(0)) 
+ sim$climateYearsUsed <- data.table(simYear = numeric(0), climateYear = numeric(0),
+                                    source = character(0), variable = character(0),
+                                    sourceFile = character(0), sourceMd5 = character(0),
+                                    layer = character(0),
+                                    yearFile = character(0))
  
  return(invisible(sim))
 }
@@ -127,22 +202,74 @@ Save <- function(sim) {
   return(invisible(sim))
 }
 
-## Write one climate year's layers to a file of their own, so they no longer point at the whole
-## historical or projected stacks. The file is shared: its name is the year and a 7-character
-## digest of where the layers came from (the source files, their sizes and times, and the layer
-## names), e.g. year2001_3f9c2a1.tif, so every process that draws that year from the same stacks
-## uses one file, in later runs too. Cache()'s file lock makes parallel processes wanting the same
-## year wait for the first to write it, then use its file.
-writeClimateYear <- function(r, year) {
-  srcs <- unique(terra::sources(r))
-  srcs <- srcs[nzchar(srcs)]
-  if (!length(srcs)) return(r)                   # in memory: it points at no stack
-  info <- file.info(srcs)
-  key <- substr(reproducible::.robustDigest(paste(
-    c(basename(srcs), info$size, as.integer(info$mtime), names(r)), collapse = "|")), 1, 7)
-  fn <- file.path(dirname(srcs[1]), paste0(year, "_", key, ".tif"))
-  reproducible::writeTo(r, writeTo = fn, overwrite = TRUE) |>
-    reproducible::Cache(quick = TRUE, .cacheExtra = key, .functionName = "writeClimateYear")
+## Writes a .vrt at `vrtFile` with one band per variable: band `layerName` of each variable's
+## source stack, with its layer name (`lyrNames`) as band description. Source paths are absolute,
+## so the .vrt stays valid if it is copied. Returns FALSE (and writes nothing) if a variable is
+## not a single file on disk, lacks the layer, or the grids differ.
+buildYearVrt <- function(srcRasters, layerName, lyrNames, vrtFile) {
+  files <- vapply(srcRasters, function(x) {
+    f <- unique(Filenames(x))
+    if (length(f) == 1L && nzchar(f) && file.exists(f)) normalizePath(f) else NA_character_
+  }, character(1))
+  bands <- vapply(srcRasters, function(x) match(layerName, names(x)), integer(1))
+  if (anyNA(files) || anyNA(bands)) return(FALSE)
+  
+  parts <- lapply(seq_along(files), function(i) {
+    tmp <- tempfile(fileext = ".vrt")
+    on.exit(unlink(tmp))
+    sf::gdal_utils("buildvrt", files[i], tmp, options = c("-b", bands[i]), quiet = TRUE)
+    x <- paste(readLines(tmp, warn = FALSE), collapse = "\n")
+    bandStart <- regexpr("<VRTRasterBand", x, fixed = TRUE)
+    list(header = substr(x, 1L, bandStart - 1L),
+         band = sub("\\s*</VRTDataset>\\s*$", "", substring(x, bandStart)))
+  })
+  if (length(unique(vapply(parts, function(p) p$header, character(1)))) != 1L) return(FALSE)
+  
+  esc <- function(z) gsub(">", "&gt;", gsub("<", "&lt;", gsub("&", "&amp;", z, fixed = TRUE), fixed = TRUE), fixed = TRUE)
+  bandsXml <- vapply(seq_along(parts), function(i) {
+    b <- parts[[i]]$band
+    b <- sub("band=\"[0-9]+\"", paste0("band=\"", i, "\""), b)
+    b <- sub("(<VRTRasterBand[^>]*>)", paste0("\\1\n    <Description>", esc(lyrNames[i]), "</Description>"), b)
+    sub("<SourceFilename[^>]*>[^<]*</SourceFilename>",
+        paste0("<SourceFilename relativeToVRT=\"0\">", esc(files[i]), "</SourceFilename>"), b)
+  }, character(1))
+  writeLines(paste0(parts[[1]]$header, paste(bandsXml, collapse = "\n"), "\n</VRTDataset>"), vrtFile)
+  TRUE
+}
+
+## Stops unless every year of `Range` (samplingRange) is among the available layer names.
+checkYearSeedRange <- function(Range, Available) {
+  if (all(is.na(Range)))
+    stop("climateYear: `yearSeed` needs `samplingRange` to be set")
+  Available <- as.numeric(gsub("[^0-9]", "", Available))
+  missingYrs <- setdiff(Range, Available)
+  if (length(missingYrs))
+    stop("climateYear: `samplingRange` years not in this run's climate data: ",
+         paste(sort(missingYrs), collapse = ", "))
+  invisible(TRUE)
+}
+
+## The climate year of each simulation year in `simYears`, named by simulation year: a year in `Range`
+## is its own climate year (as in `sampleYear()`), the others are drawn from `Range` with `seed`.
+## The draw uses a fixed RNG kind and puts the caller's RNG kind and `.Random.seed` back afterwards,
+## so it neither depends on nor changes the run's random numbers.
+yearSequence <- function(simYears, Range, seed) {
+  oldKind <- RNGkind()
+  hadSeed <- exists(".Random.seed", envir = globalenv(), inherits = FALSE)
+  if (hadSeed) oldSeed <- get(".Random.seed", envir = globalenv())
+  on.exit({
+    do.call(RNGkind, as.list(oldKind))
+    if (hadSeed) assign(".Random.seed", oldSeed, envir = globalenv())
+    else if (exists(".Random.seed", envir = globalenv(), inherits = FALSE))
+      rm(".Random.seed", envir = globalenv())
+  }, add = TRUE)
+  RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+  set.seed(seed)
+  
+  years <- simYears
+  drawn <- !simYears %in% Range
+  years[drawn] <- Range[sample.int(length(Range), sum(drawn), replace = TRUE)]
+  setNames(years, simYears)
 }
 
 sampleYear <- function(Range, Starting, Ending, Time, Available) {
@@ -162,7 +289,7 @@ sampleYear <- function(Range, Starting, Ending, Time, Available) {
   if (Time %in% Range) {
     theYear <- Time
   } else {
-    theYear <- sample(Range, size = 1)
+    theYear <- Range[sample.int(length(Range), 1L)] ## `sample(Range)` samples 1:Range if length 1
   }
   
   
@@ -198,6 +325,9 @@ sampleYear <- function(Range, Starting, Ending, Time, Available) {
   dPath <- asPath(getOption("reproducible.destinationPath", dataPath(sim)), 1)
   message(currentModule(sim), ": using dataPath '", dPath, "'.")
 
+  ## Init checks the run's times only against climate rasters the user supplied, not the placeholder below
+  mod$climateSupplied <- suppliedElsewhere("projectedClimateRasters", sim) ||
+    suppliedElsewhere("historicalClimateRasters", sim)
   if (!suppliedElsewhere("projectedClimateRasters", sim)) {
     Range <- start(sim):end(sim)
     sim$projectedClimateRasters <- list("fooVar" = terra::rast(nlyrs = length(Range)))
@@ -205,4 +335,14 @@ sampleYear <- function(Range, Starting, Ending, Time, Available) {
   }
   
   return(invisible(sim))
+}
+
+## The layer names ("year2011", ...) of the first variable of each list of climate rasters, both
+## lists together. A list may be NULL or empty: an NRV run asks canClimateData for no projected
+## years, and gets an empty `projectedClimateRasters` (FireSense, 2026-10-09).
+availableClimateYears <- function(projected, historical) {
+  yrs <- c()
+  if (length(projected)) yrs <- names(projected[[1]])
+  if (length(historical)) yrs <- sort(unique(c(yrs, names(historical[[1]]))))
+  yrs
 }

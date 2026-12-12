@@ -1,7 +1,6 @@
-## Each climate year is written to its own file beside the climate stacks. The file was named
-## with the R process ID, so every process wrote its own copy of every year it drew and none
-## was ever removed (169 files, 1.8 GB, in one project). It is now named by the year and a
-## digest of its sources, shared by every process that draws that year.
+## Each simulation year's climate is a small .vrt in the run's own outputPath that points at the
+## source stacks' band. Before, every process wrote a .tif copy of every year it drew beside the
+## stacks, named by its process ID, and none was removed (169 files, 1.8 GB, in one project).
 
 climateStacks <- function(dir) {
   r <- terra::rast(nrows = 5, ncols = 5, xmin = 0, xmax = 5, ymin = 0, ymax = 5,
@@ -24,32 +23,25 @@ runClimateYear <- function(climDir, outDir) {
        names = names(sim$currentClimateRasters), values = terra::values(sim$currentClimateRasters))
 }
 
-test_that("processes drawing the same climate year share one file, not one per process ID", {
+test_that("parallel processes write nothing beside the climate stacks; each run reads its own .vrt", {
   skip_on_os("windows")                          # forks two R processes
   climDir <- withr::local_tempdir()
   climateStacks(climDir)
+  before <- list.files(climDir)
 
   runs <- parallel::mclapply(1:2, function(i) {
     runClimateYear(climDir, file.path(testPaths$outputPath, i))
   }, mc.cores = 2)
   expect_false(identical(runs[[1]]$pid, runs[[2]]$pid))
 
-  ## every simulation year is a historical year here, so the years drawn are 2001 to 2003
-  yearFiles <- list.files(climDir, "^year")
-  expect_length(yearFiles, 3L)
-  expect_match(yearFiles, "^year200[1-3]_[0-9a-f]{7}\\.tif$")
-  expect_identical(runs[[1]]$source, runs[[2]]$source)
-  expect_identical(basename(runs[[1]]$source), grep("^year2003_", yearFiles, value = TRUE))
+  expect_identical(list.files(climDir), before)  # no copies of any year beside the stacks
+  for (i in 1:2) {
+    expect_match(runs[[i]]$source, "climate_simYear2003_climYear2003\\.vrt$")
+    expect_true(startsWith(normalizePath(runs[[i]]$source), normalizePath(file.path(testPaths$outputPath, i))))
+  }
 
-  ## the file holds that year's layer of each variable
+  ## the .vrt gives that year's layer of each variable
   expect_identical(runs[[1]]$names, c("CMD", "MDC"))
   expect_equal(runs[[1]]$values[, "CMD"], 51:75)
   expect_equal(runs[[1]]$values[, "MDC"], 2 * (51:75))
-
-  ## a later run reuses the files without writing them again
-  before <- file.mtime(file.path(climDir, yearFiles))
-  Sys.sleep(1.1)
-  runClimateYear(climDir, file.path(testPaths$outputPath, 3))
-  expect_identical(list.files(climDir, "^year"), yearFiles)
-  expect_identical(file.mtime(file.path(climDir, yearFiles)), before)
 })

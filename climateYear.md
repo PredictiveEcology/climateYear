@@ -1,7 +1,7 @@
 ---
 title: "climateYear Manual"
-subtitle: "v.0.1.0.9001"
-date: "Last updated: 2026-11-19"
+subtitle: "v.0.1.0.9004"
+date: "Last updated: 2026-12-12"
 output:
   bookdown::html_document2:
     toc: true
@@ -144,6 +144,15 @@ Summary of user-visible parameters (Table \@ref(tab:moduleParams-climateYear))
    <td style="text-align:left;"> if randomly sampling the year for a given climate, the simulation year at which to begin this process </td>
    <td style="text-align:left;"> TRUE </td>
   </tr>
+  <tr>
+   <td style="text-align:left;"> yearSeed </td>
+   <td style="text-align:left;"> integer </td>
+   <td style="text-align:left;"> NA </td>
+   <td style="text-align:left;"> NA </td>
+   <td style="text-align:left;"> NA </td>
+   <td style="text-align:left;"> When set, every simulation year's climate year is drawn once, at the first `getClimate` event, from this seed, independently of any other use of random numbers in the run: runs with the same `yearSeed` and `samplingRange` get the same sequence (e.g. all study areas of one replicate). Requires `samplingRange`, and every year in it must be available. NA: draw each year from the session's random numbers, as before </td>
+   <td style="text-align:left;"> TRUE </td>
+  </tr>
 </tbody>
 </table>
 
@@ -182,6 +191,11 @@ Description of the module outputs (Table \@ref(tab:moduleOutputs-climateYear)).
    <td style="text-align:left;"> climateYearRecord </td>
    <td style="text-align:left;"> data.table </td>
    <td style="text-align:left;"> record of which climate year was used for which simulation year </td>
+  </tr>
+  <tr>
+   <td style="text-align:left;"> climateYearsUsed </td>
+   <td style="text-align:left;"> data.table </td>
+   <td style="text-align:left;"> one row per simulation year and climate variable: the climate year used, whether it came from historical or projected rasters, the source file (`sourceFile`), its md5 checksum (`sourceMd5`, taken the first time the file is used in a run) and layer name it was read from, and the per-year file (`yearFile`, a .vrt in `file.path(outputPath(sim), "climate")` that points at the source band). Also written to `climateYearsUsed.csv` in `outputPath(sim)` every year </td>
   </tr>
   <tr>
    <td style="text-align:left;"> currentClimateRasters </td>
