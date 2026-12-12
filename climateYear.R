@@ -10,7 +10,7 @@ defineModule(sim, list(
   keywords = c(),
   authors = c(person(c("Ian", "Eddy", role = c("aut", "cre"), email = "ian.eddy@nrcan-rncan.gc.ca"))),
   childModules = character(0),
-  version = list(climateYear = "0.1.0.9003"),
+  version = list(climateYear = "0.1.0.9004"),
   timeframe = as.POSIXlt(c(NA, NA)),
   timeunit = "year",
   loadOrder = list(before = c("fireSense_dataPrepPredict")),
@@ -127,7 +127,9 @@ doEvent.climateYear = function(sim, eventTime, eventType) {
         names(sim$currentClimateRasters) <- names(currentLyrs)
       } else {
         fn <- paste0(fnStem, ".tif")
-        sim$currentClimateRasters <- writeRaster(currentLyrs, filename = fn, overwrite = TRUE)
+        ## the default placeholder layers (no climate supplied) have no values to write
+        sim$currentClimateRasters <- if (any(terra::hasValues(currentLyrs)))
+          writeRaster(currentLyrs, filename = fn, overwrite = TRUE) else currentLyrs
       }
       
       ## md5 of a source stack can be multi-GB: compute it once per file per run
@@ -174,7 +176,8 @@ doEvent.climateYear = function(sim, eventTime, eventType) {
 Init <- function(sim) {
  mod$md5 <- character(0) ## md5 of each source stack file, filled as files are first used
  ## model-year times match no climate year; a samplingRange is the deliberate way to sample with them
- if (mod$climateSupplied && all(is.na(P(sim)$samplingRange)))
+ ## NULL when .inputObjects did not run: SpaDES.core skips it when every input was supplied
+ if (!isFALSE(mod$climateSupplied) && all(is.na(P(sim)$samplingRange)))
    checkCalendarYears(start(sim), end(sim), module = "climateYear",
                       hint = "To draw random climate years on purpose, set `samplingRange`.")
  mod$yearSequence <- NULL ## drawn at the first getClimate event when `yearSeed` is set

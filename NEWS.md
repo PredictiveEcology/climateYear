@@ -1,5 +1,8 @@
 # climateYear (development version)
 
+* Each simulation year's climate stays a small `.vrt` in the run's `outputPath` (this branch), not development's shared `year<year>_<digest>.tif` copy beside the climate stacks (#11): nothing is written into the shared input folders and no `Cache()` call is made each year. Development's tests are adapted to it.
+* With no climate supplied, the placeholder layers have no values; `getClimate` now keeps them in memory instead of failing to write them.
+* `init` no longer stops when every input was passed as `objects` (SpaDES.core then skips `.inputObjects`, which sets `mod$climateSupplied`).
 * `climateData` now comes from its development branch (>= 3.0.0.9000, ClimateNA v7.70): the FireSense branch of climateData has nothing development lacks.
 * new parameter `yearSeed` (default `NA`). When set, every simulation year's climate year is drawn once, at the first `getClimate` event, from this seed and independently of the run's other random numbers, so runs with the same `yearSeed` and `samplingRange` (e.g. all study areas of one replicate) use the same climate year in each simulation year. It needs `samplingRange`, and the run stops, naming them, if a `samplingRange` year is not in its climate data. `NA` keeps the previous behaviour (a draw from the session's random numbers each year).
 * `getClimate` no longer stops when `projectedClimateRasters` is an empty list, as in an NRV run that asks for no projected years (`availableClimateYears()`).
